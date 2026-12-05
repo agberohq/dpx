@@ -10,6 +10,8 @@ github.com/agberohq/oshodi v0.0.0-20261109205630-db8bb2f6912f h1:kSAFL3ue5ffS6jc
 github.com/agberohq/oshodi v0.0.0-20261109205630-db8bb2f6912f/go.mod h1:F2EnZ82IhQxPQqYDUPKuLL0m9zwq40XLjZY1AgPSisw=
 github.com/agberohq/oshodi v0.0.0-20261119125611-05dd41c9ac74 h1:BchtM7O4bow8g04exXyhfba93pQKw2sc0+xAZRaJ5ww=
 github.com/agberohq/oshodi v0.0.0-20261119125611-05dd41c9ac74/go.mod h1:XXL8AYRbf5GBWGcgVw9pQZU0ampXc0bsTI+F/PObXiY=
+github.com/agberohq/oshodi v0.0.0-20261119144604-1083721ef134 h1:4aE4kATrh22DNqJv2DzaKNULbpjrZfMykvNHbihsmWA=
+github.com/agberohq/oshodi v0.0.0-20261119144604-1083721ef134/go.mod h1:XXL8AYRbf5GBWGcgVw9pQZU0ampXc0bsTI+F/PObXiY=
 github.com/alecthomas/template v0.0.0-20160405071501-a0175ee3bccc/go.mod h1:LOuyumcjzFXgccqObfd/Ljyb9UuFJ6TxHnclSeseNhc=
 github.com/alecthomas/template v0.0.0-20190718012654-fb15b899a751/go.mod h1:LOuyumcjzFXgccqObfd/Ljyb9UuFJ6TxHnclSeseNhc=
 github.com/alecthomas/units v0.0.0-20151022065526-2efee857e7cf/go.mod h1:ybxpYRFXyAe+OPACYpWeL0wqObRcbAqCMya13uyzqw0=
@@ -190,6 +192,8 @@ github.com/olekukonko/cat v0.0.0-20250911104152-50322a0618f6 h1:zrbMGy9YXpIeTnGj
 github.com/olekukonko/cat v0.0.0-20250911104152-50322a0618f6/go.mod h1:rEKTHC9roVVicUIfZK7DYrdIoM0EOr8mK1Hj5s3JjH0=
 github.com/olekukonko/hlc v0.0.0-20260529191743-5065e994d565 h1:kZjTY3NF1xyY4aTLmBXAkXuCZoD4mxBN613hpDU+59U=
 github.com/olekukonko/hlc v0.0.0-20260529191743-5065e994d565/go.mod h1:/OT1J/9KJV8Pn5NOJFikQeW/iN6baStoJQVXCYmdQDg=
+github.com/olekukonko/hlc v0.0.0-20261128070446-cc7af5d1462c h1:9csnGY37gGrNpTBpTB9BeSv14rir5bpDGdYhxSM0hY8=
+github.com/olekukonko/hlc v0.0.0-20261128070446-cc7af5d1462c/go.mod h1:/OT1J/9KJV8Pn5NOJFikQeW/iN6baStoJQVXCYmdQDg=
 github.com/olekukonko/jack v0.0.0-20261031191033-176ae76d7ebc h1:RYuFtTwkmM+9gxQ5Zw49svXDFBU9szvV5dFb2JGP4qQ=
 github.com/olekukonko/jack v0.0.0-20261031191033-176ae76d7ebc/go.mod h1:MIWNZrV1lFuUt+GUI33bxvcc05gg+zz5o+nTqgLmDrQ=
 github.com/olekukonko/ll v0.1.9 h1:7twe+xnE6CSlfOlvGj0Finwnvr3CgWt25W33yuWNI6k=

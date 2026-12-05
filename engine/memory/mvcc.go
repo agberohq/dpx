@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"github.com/agberohq/dpx/engine"
+
+	"github.com/tidwall/btree"
 )
 
 // MVCCEngine is a Multi-Version Concurrency Control in-memory storage engine.
@@ -81,9 +83,19 @@ type MVCCEngine struct {
 type mvccShard struct {
 	mu   sync.RWMutex            // guards the data map structure
 	data map[string]*atomicValue // key -> atomic pointer to []*mvccEntry
+	// keys orders data's keys so a range scan visits only the keys in its
+	// range. Without it every scan walked the whole map, so the cost of one
+	// range read grew with the size of the store. Guarded by mu, like data.
+	keys *btree.BTreeG[string]
 	// dirty records keys written since the last compaction pass, so compaction
 	// cost follows recent writes instead of the whole keyspace.
 	dirty map[string]struct{}
+}
+
+// newKeyIndex returns an ordered key set. The shard's mutex already guards
+// it, so the tree's own locking is switched off.
+func newKeyIndex() *btree.BTreeG[string] {
+	return btree.NewBTreeGOptions(func(a, b string) bool { return a < b }, btree.Options{NoLocks: true})
 }
 
 // lookup resolves the atomic value for key under a brief read lock, or
@@ -159,6 +171,7 @@ func newMVCCEngine(sharded bool) *MVCCEngine {
 	for i := range e.shards {
 		e.shards[i] = &mvccShard{
 			data:  make(map[string]*atomicValue, 1024),
+			keys:  newKeyIndex(),
 			dirty: make(map[string]struct{}, 256),
 		}
 	}
@@ -195,6 +208,7 @@ func (e *MVCCEngine) Open() error {
 		if !ok {
 			av = newAtomicValue(nil)
 			s.data[k] = av
+			s.keys.Set(k)
 		}
 		entries := av.Load()
 		entries = append(entries, &mvccEntry{
@@ -292,6 +306,7 @@ func (e *MVCCEngine) ApplyBatch(b engine.Batch, _ engine.WriteOptions) error {
 			if !ok {
 				av = newAtomicValue(nil)
 				s.data[op.key] = av
+				s.keys.Set(op.key)
 			}
 			s.dirty[op.key] = struct{}{}
 			entries := av.Load()
@@ -400,6 +415,7 @@ func (e *MVCCEngine) applyShardEntries(shardIdx int, ops []keyedOp) {
 		if !ok {
 			av = newAtomicValue(nil)
 			s.data[ko.key] = av
+			s.keys.Set(ko.key)
 		}
 		s.dirty[ko.key] = struct{}{}
 		entries := av.Load()
@@ -418,6 +434,16 @@ func (e *MVCCEngine) applyShardEntries(shardIdx int, ops []keyedOp) {
 	s.mu.Unlock()
 }
 
+// keyedOpsPool recycles the per-transaction entry slice. Entries themselves
+// are separate allocations and outlive the slice, so returning the slice after
+// the shard writes is safe.
+var keyedOpsPool = sync.Pool{
+	New: func() any {
+		s := make([]keyedOp, 0, 64)
+		return &s
+	},
+}
+
 // ApplySortedDirect applies ops that the caller has already sorted by Shard,
 // taking each shard's write lock once for its contiguous run. A caller-sorted
 // flat slice avoids per-shard grouping allocations.
@@ -428,8 +454,17 @@ func (e *MVCCEngine) ApplySortedDirect(ops []MVCCWriteOp) uint64 {
 	}
 	startSeq, commitSeq := e.commits.reserve(&e.seqCounter, uint64(len(ops)))
 
-	// One allocation for the whole transaction, not one per shard run.
-	entries := newKeyedOps(ops, commitSeq)
+	// One allocation for the whole transaction, recycled afterwards.
+	bufPtr := keyedOpsPool.Get().(*[]keyedOp)
+	entries := (*bufPtr)[:0]
+	for i := range ops {
+		entries = append(entries, keyedOp{
+			key:   ops[i].Key,
+			entry: &mvccEntry{seq: commitSeq, value: ops[i].Value, deleted: ops[i].Op == 'd'},
+			op:    ops[i].Op,
+			value: ops[i].Value,
+		})
+	}
 	for i := 0; i < len(ops); {
 		shardIdx := ops[i].Shard
 		j := i + 1
@@ -440,6 +475,8 @@ func (e *MVCCEngine) ApplySortedDirect(ops []MVCCWriteOp) uint64 {
 		i = j
 	}
 
+	*bufPtr = entries[:0]
+	keyedOpsPool.Put(bufPtr)
 	e.commits.complete(startSeq, commitSeq)
 	return commitSeq
 }
@@ -490,6 +527,7 @@ func (e *MVCCEngine) ApplyShardDirect(shardIdx int, writes []MVCCWriteOp) uint64
 		if !ok {
 			av = newAtomicValue(nil)
 			s.data[ko.key] = av
+			s.keys.Set(ko.key)
 		}
 		s.dirty[ko.key] = struct{}{}
 		entries := av.Load()
@@ -656,6 +694,7 @@ func (e *MVCCEngine) Compact() int {
 			if safeSeq == 0 && entries[newest1].deleted {
 				removed += len(entries)
 				delete(s.data, k)
+				s.keys.Delete(k)
 				continue
 			}
 
@@ -838,22 +877,19 @@ func (e *MVCCEngine) newIterator(start, end []byte, seq uint64) engine.Iterator 
 	for i := range e.shards {
 		st := e.shards[i]
 		st.mu.RLock()
-		for k, av := range st.data {
-			// Filter by range
-			if k < ss {
-				continue
-			}
+		st.keys.Ascend(ss, func(k string) bool {
 			if se != "" && k >= se {
-				continue
+				return false
 			}
 			// Skip internal keys
 			if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
-				continue
+				return true
 			}
 			// Lock-free read of entry slice
+			av := st.data[k]
 			entries := av.Load()
 			if len(entries) == 0 {
-				continue
+				return true
 			}
 			// Find the right version
 			idx := latestVersionAt(av, entries, seq)
@@ -862,7 +898,8 @@ func (e *MVCCEngine) newIterator(start, end []byte, seq uint64) engine.Iterator 
 				copy(cp, entries[idx].value)
 				pairs = append(pairs, [2][]byte{[]byte(k), cp})
 			}
-		}
+			return true
+		})
 		st.mu.RUnlock()
 	}
 

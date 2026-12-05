@@ -3,16 +3,19 @@ module github.com/agberohq/dpx
 go 1.26.0
 
 require (
-	github.com/agberohq/oshodi v0.0.0-20261119125611-05dd41c9ac74
+	github.com/agberohq/oshodi v0.0.0-20261119144604-1083721ef134
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.9.6
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
-	github.com/olekukonko/hlc v0.0.0-20260529191743-5065e994d565
+	github.com/olekukonko/hlc v0.0.0-20261128070446-cc7af5d1462c
 	github.com/olekukonko/jack v0.0.0-20261031191033-176ae76d7ebc
 	github.com/olekukonko/ll v0.1.9
 	github.com/tidwall/btree v1.8.2
 )
+
+// raft-boltdb tests import go-metrics/compat, removed in v0.7.0.
+replace github.com/hashicorp/go-metrics => github.com/hashicorp/go-metrics v0.5.4
 
 require (
 	github.com/DataDog/zstd v1.5.7 // indirect
@@ -75,9 +78,3 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-// raft-boltdb tests import go-metrics/compat, removed in v0.7.0.
-replace github.com/hashicorp/go-metrics => github.com/hashicorp/go-metrics v0.5.4
-
-// Local development: the adapter uses Oshodi snapshots (Bucket.Snapshot).
-// Replace with a version bump once Oshodi publishes them.
-replace github.com/agberohq/oshodi => /Users/oleku/gopath/src/github.com/agberohq/oshodi
