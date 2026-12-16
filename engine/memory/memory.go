@@ -439,83 +439,15 @@ func (e *Engine) RawIter(start, end []byte) engine.Iterator {
 }
 
 func (e *Engine) rawIterLegacy(start, end []byte) engine.Iterator {
-	var matStart time.Time
-	if e.telemetry != nil {
-		matStart = time.Now()
-	}
-
-	s := e.cur.Load()
-	ss, se := string(start), string(end)
-	var pairs [][2][]byte
-
-	if se == "" {
-		s.tree.Scan(func(it item) bool {
-			if it.key < ss {
-				return true
-			}
-			cp := make([]byte, len(it.value))
-			copy(cp, it.value)
-			pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-			return true
-		})
-	} else {
-		s.tree.Ascend(item{key: ss}, func(it item) bool {
-			if it.key >= se {
-				return false
-			}
-			cp := make([]byte, len(it.value))
-			copy(cp, it.value)
-			pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-			return true
-		})
-	}
-
-	if e.telemetry != nil {
-		e.telemetry.RecordIterMaterialise(time.Since(matStart))
-	}
-
-	return &memIter{pairs: pairs, pos: -1}
+	return treesIter([]*btree.BTreeG[item]{e.cur.Load().tree}, scanRange{start: string(start), end: string(end), raw: true})
 }
 
 func (e *Engine) rawIterSharded(start, end []byte) engine.Iterator {
-	var matStart time.Time
-	if e.telemetry != nil {
-		matStart = time.Now()
-	}
-
-	var pairs [][2][]byte
-	ss, se := string(start), string(end)
+	trees := make([]*btree.BTreeG[item], len(e.shards))
 	for i := range e.shards {
-		st := e.shards[i].cur.Load()
-		if se == "" {
-			st.tree.Scan(func(it item) bool {
-				if it.key < ss {
-					return true
-				}
-				cp := make([]byte, len(it.value))
-				copy(cp, it.value)
-				pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-				return true
-			})
-		} else {
-			st.tree.Ascend(item{key: ss}, func(it item) bool {
-				if it.key >= se {
-					return false
-				}
-				cp := make([]byte, len(it.value))
-				copy(cp, it.value)
-				pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-				return true
-			})
-		}
+		trees[i] = e.shards[i].cur.Load().tree
 	}
-	sort.Slice(pairs, func(i, j int) bool { return string(pairs[i][0]) < string(pairs[j][0]) })
-
-	if e.telemetry != nil {
-		e.telemetry.RecordIterMaterialise(time.Since(matStart))
-	}
-
-	return &memIter{pairs: pairs, pos: -1}
+	return treesIter(trees, scanRange{start: string(start), end: string(end), raw: true})
 }
 
 // Sharded Batch
@@ -609,48 +541,12 @@ func (s *memSnapshot) GetVersion(key []byte) (engine.EpochRecord, error) {
 }
 
 func (s *memSnapshot) NewIter(start, end []byte) engine.Iterator {
-	var matStart time.Time
-	if s.telemetry != nil {
-		matStart = time.Now()
-	}
+	return treesIter([]*btree.BTreeG[item]{s.s.tree}, scanRange{start: string(start), end: string(end)})
+}
 
-	ss, se := string(start), string(end)
-	prefix := "__dpx:"
-	var pairs [][2][]byte
-
-	if se == "" {
-		s.s.tree.Scan(func(it item) bool {
-			if it.key < ss {
-				return true
-			}
-			if len(it.key) >= len(prefix) && it.key[:len(prefix)] == prefix {
-				return true
-			}
-			cp := make([]byte, len(it.value))
-			copy(cp, it.value)
-			pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-			return true
-		})
-	} else {
-		s.s.tree.Ascend(item{key: ss}, func(it item) bool {
-			if it.key >= se {
-				return false
-			}
-			if len(it.key) >= len(prefix) && it.key[:len(prefix)] == prefix {
-				return true
-			}
-			cp := make([]byte, len(it.value))
-			copy(cp, it.value)
-			pairs = append(pairs, [2][]byte{[]byte(it.key), cp})
-			return true
-		})
-	}
-
-	if s.telemetry != nil {
-		s.telemetry.RecordIterMaterialise(time.Since(matStart))
-	}
-
-	return &memIter{pairs: pairs, pos: -1}
+// NewReverseIter implements engine.ReverseSnapshot.
+func (s *memSnapshot) NewReverseIter(start, end []byte) engine.Iterator {
+	return treesIter([]*btree.BTreeG[item]{s.s.tree}, scanRange{start: string(start), end: string(end), reverse: true})
 }
 
 func (s *memSnapshot) Sequence() uint64 { return s.s.applied }
@@ -687,56 +583,20 @@ func (s *shardedSnapshot) GetVersion(key []byte) (engine.EpochRecord, error) {
 }
 
 func (s *shardedSnapshot) NewIter(start, end []byte) engine.Iterator {
-	var matStart time.Time
-	if s.telemetry != nil {
-		matStart = time.Now()
+	trees := make([]*btree.BTreeG[item], len(s.states))
+	for i, st := range s.states {
+		trees[i] = st.tree
 	}
+	return treesIter(trees, scanRange{start: string(start), end: string(end)})
+}
 
-	var all [][2][]byte
-	ss, se := string(start), string(end)
-	prefix := "__dpx:"
-	for i := range s.states {
-		if se == "" {
-			s.states[i].tree.Scan(func(it item) bool {
-				if it.key < ss {
-					return true
-				}
-				if len(it.key) >= len(prefix) && it.key[:len(prefix)] == prefix {
-					return true
-				}
-				cp := make([]byte, len(it.value))
-				copy(cp, it.value)
-				all = append(all, [2][]byte{[]byte(it.key), cp})
-				return true
-			})
-		} else {
-			s.states[i].tree.Ascend(item{key: ss}, func(it item) bool {
-				if it.key >= se {
-					return false
-				}
-				if len(it.key) >= len(prefix) && it.key[:len(prefix)] == prefix {
-					return true
-				}
-				cp := make([]byte, len(it.value))
-				copy(cp, it.value)
-				all = append(all, [2][]byte{[]byte(it.key), cp})
-				return true
-			})
-		}
+// NewReverseIter implements engine.ReverseSnapshot.
+func (s *shardedSnapshot) NewReverseIter(start, end []byte) engine.Iterator {
+	trees := make([]*btree.BTreeG[item], len(s.states))
+	for i, st := range s.states {
+		trees[i] = st.tree
 	}
-
-	if s.telemetry != nil {
-		s.telemetry.RecordIterMaterialise(time.Since(matStart))
-	}
-
-	// Sort by key so forward and reverse iteration are globally ordered.
-	// Each shard's btree is internally sorted but concatenation across
-	// 64 shards loses global order — a single sort here restores it.
-	sort.Slice(all, func(i, j int) bool {
-		return string(all[i][0]) < string(all[j][0])
-	})
-
-	return &memIter{pairs: all, pos: -1}
+	return treesIter(trees, scanRange{start: string(start), end: string(end), reverse: true})
 }
 
 // Sequence returns the maximum applied index across all shards.
@@ -754,51 +614,6 @@ func (s *shardedSnapshot) Sequence() uint64 {
 func (s *shardedSnapshot) Close() error { return nil }
 
 // Iterator
-
-type memIter struct {
-	pairs [][2][]byte
-	pos   int
-}
-
-func (it *memIter) First() bool {
-	it.pos = 0
-	return it.pos < len(it.pairs)
-}
-
-func (it *memIter) Next() bool {
-	it.pos++
-	return it.pos < len(it.pairs)
-}
-
-func (it *memIter) Prev() bool {
-	if it.pos <= 0 {
-		it.pos = -1
-		return false
-	}
-	it.pos--
-	return true
-}
-
-func (it *memIter) Valid() bool {
-	return it.pos >= 0 && it.pos < len(it.pairs)
-}
-
-func (it *memIter) Key() []byte {
-	if !it.Valid() {
-		return nil
-	}
-	return it.pairs[it.pos][0]
-}
-
-func (it *memIter) Value() []byte {
-	if !it.Valid() {
-		return nil
-	}
-	return it.pairs[it.pos][1]
-}
-
-func (it *memIter) Error() error { return nil }
-func (it *memIter) Close() error { return nil }
 
 // Helpers
 

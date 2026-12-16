@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/agberohq/dpx"
@@ -149,6 +150,100 @@ func TestGetRangeReverse(t *testing.T) {
 	}
 	if string(pairs[0].Key) != "c" {
 		t.Errorf("first reverse key = %q, want c", pairs[0].Key)
+	}
+}
+
+// Range scans read lazily on every engine and skip DPX's internal keys in
+// both directions. Keys "A…" sort below the internal "__dpx:" keys and "a…"
+// above them, so a range covering both crosses the internal block.
+func TestRangeScansOnEveryEngine(t *testing.T) {
+	opens := []struct {
+		name string
+		open func(t *testing.T) (*dpx.Node, error)
+	}{
+		{"embedded", func(*testing.T) (*dpx.Node, error) { return dpx.OpenEmbedded(dpx.Config{}) }},
+		{"sharded", func(*testing.T) (*dpx.Node, error) { return dpx.OpenSharded(dpx.Config{}) }},
+		{"concurrent", func(*testing.T) (*dpx.Node, error) { return dpx.OpenConcurrent(dpx.Config{}) }},
+		{"pebble", func(t *testing.T) (*dpx.Node, error) { return dpx.OpenPebble(dpx.Config{DataDir: t.TempDir()}) }},
+	}
+	ctx := context.Background()
+	var all []string
+	for _, prefix := range []string{"A", "a"} {
+		for i := 0; i < 20; i++ {
+			all = append(all, fmt.Sprintf("%s%03d", prefix, i))
+		}
+	}
+	keysOf := func(pairs []dpx.KVPair) []string {
+		out := make([]string, len(pairs))
+		for i, p := range pairs {
+			out[i] = string(p.Key)
+		}
+		return out
+	}
+	reversed := func(keys []string) []string {
+		out := make([]string, len(keys))
+		for i, k := range keys {
+			out[len(keys)-1-i] = k
+		}
+		return out
+	}
+	for _, o := range opens {
+		t.Run(o.name, func(t *testing.T) {
+			n, err := o.open(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = n.Close() })
+			if err := n.RunInTx(ctx, func(tx dpx.KVTx) error {
+				for _, k := range all {
+					if err := tx.Set(ctx, []byte(k), []byte(k)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cases := []struct {
+				name  string
+				limit int
+				want  []string
+			}{
+				{"forward all", 0, all},
+				{"forward limit", 25, all[:25]},
+				{"reverse all", 0, reversed(all)},
+				{"reverse limit", 25, reversed(all)[:25]},
+			}
+			for _, c := range cases {
+				reverse := c.name[0] == 'r'
+				scan := func(get func(context.Context, []byte, []byte, int) ([]dpx.KVPair, error)) []string {
+					pairs, err := get(ctx, []byte("A"), []byte("z"), c.limit)
+					if err != nil {
+						t.Fatalf("%s: %v", c.name, err)
+					}
+					return keysOf(pairs)
+				}
+				outside := n.GetRange
+				if reverse {
+					outside = n.GetRangeReverse
+				}
+				if got := scan(outside); fmt.Sprint(got) != fmt.Sprint(c.want) {
+					t.Fatalf("%s outside a transaction = %v, want %v", c.name, got, c.want)
+				}
+				if err := n.RunInTx(ctx, func(tx dpx.KVTx) error {
+					inside := tx.GetRange
+					if reverse {
+						inside = tx.GetRangeReverse
+					}
+					if got := scan(inside); fmt.Sprint(got) != fmt.Sprint(c.want) {
+						t.Fatalf("%s inside a transaction = %v, want %v", c.name, got, c.want)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

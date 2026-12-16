@@ -111,6 +111,16 @@ func clampDuration(d, min, max time.Duration) time.Duration {
 //
 // Iterators expose First/Next/Prev but no seek-to-last, so a reverse scan
 // walks forward while retaining only the trailing `limit` entries.
+// reverseRange returns up to limit pairs of [start, end), greatest key first.
+// An engine that can iterate backwards reads only those pairs; any other is
+// scanned forward with the last limit pairs kept.
+func reverseRange(snap engine.Snapshot, start, end []byte, limit int) ([]KVPair, error) {
+	if rs, ok := snap.(engine.ReverseSnapshot); ok {
+		return collectIter(rs.NewReverseIter(start, end), limit, false)
+	}
+	return collectIter(snap.NewIter(start, end), limit, true)
+}
+
 func collectIter(iter engine.Iterator, limit int, reverse bool) ([]KVPair, error) {
 	defer iter.Close()
 

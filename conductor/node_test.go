@@ -2,7 +2,9 @@ package conductor
 
 import (
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/agberohq/dpx/engine/memory"
 	"github.com/agberohq/dpx/shared"
@@ -169,35 +171,79 @@ func TestNode_AppliedIndex(t *testing.T) {
 	}
 }
 
-// An entry abandoned by a shutdown returns to the shared pool with its result
-// still buffered. A later proposal that takes it must wait for its own result:
-// reading the stale one acknowledges the write before it is applied.
-func TestNode_ReusedEntryDoesNotReturnStaleResult(t *testing.T) {
+// Proposal entries are pooled across every node in the process. A node shut
+// down with writes in flight must not leave results behind for another node's
+// callers, and concurrent callers must each get their own result: every
+// acknowledged write is visible as soon as Propose returns, and no caller
+// waits forever for a result someone else took.
+func TestNode_ProposeReturnsOwnResult(t *testing.T) {
+	abandonInFlight(t)
+
 	eng := memory.New()
-	node, err := Open(shared.Config{NodeID: "node1", Engine: eng}, eng, nil)
+	node, err := Open(shared.Config{NodeID: "node2", Engine: eng}, eng, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer node.Shutdown()
 
-	const n = 64
-	for range n {
-		abandoned := &proposalEntry{resultCh: make(chan shared.ApplyResult, 1)}
-		abandoned.resultCh <- shared.ApplyResult{Conflict: true}
-		entryPool.Put(abandoned)
+	const writers, perWriter = 32, 300
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range perWriter {
+				key := []byte(fmt.Sprintf("w%02d-%04d", w, i))
+				p := &shared.Proposal{Writes: []shared.WriteEntry{{Op: shared.OpSet, Key: key, Value: key}}}
+				if _, err := node.Propose(p.Marshal()); err != nil {
+					errs <- fmt.Errorf("propose %s: %w", key, err)
+					return
+				}
+				if val, err := eng.Get(key); err != nil || string(val) != string(key) {
+					errs <- fmt.Errorf("%s acknowledged before it was applied: %q, %v", key, val, err)
+					return
+				}
+			}
+		}()
 	}
-	for i := range n {
-		key := []byte(fmt.Sprintf("key-%d", i))
-		p := &shared.Proposal{Writes: []shared.WriteEntry{{Op: shared.OpSet, Key: key, Value: []byte("v")}}}
-		result, err := node.Propose(p.Marshal())
-		if err != nil {
-			t.Fatalf("Propose %d: %v", i, err)
-		}
-		if result.Conflict {
-			t.Fatalf("proposal %d returned a stale result", i)
-		}
-		if val, err := eng.Get(key); err != nil || string(val) != "v" {
-			t.Fatalf("proposal %d was acknowledged before its write applied: %q, %v", i, val, err)
-		}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("a caller is still waiting for its result")
 	}
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// abandonInFlight shuts a node down while writers are mid-proposal, so some
+// callers give up on entries the applier still holds.
+func abandonInFlight(t *testing.T) {
+	t.Helper()
+	eng := memory.New()
+	node, err := Open(shared.Config{NodeID: "node1", Engine: eng}, eng, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var wg sync.WaitGroup
+	for w := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				key := []byte(fmt.Sprintf("a%02d-%04d", w, i))
+				p := &shared.Proposal{Writes: []shared.WriteEntry{{Op: shared.OpSet, Key: key, Value: key}}}
+				if _, err := node.Propose(p.Marshal()); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(2 * time.Millisecond)
+	_ = node.Shutdown()
+	wg.Wait()
 }

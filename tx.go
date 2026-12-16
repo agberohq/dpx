@@ -197,24 +197,12 @@ func (tx *dpxTx) AtomicAdd(ctx context.Context, key []byte, delta int64) (int64,
 
 // GetRange scans keys in [start, end) within the snapshot.
 func (tx *dpxTx) GetRange(ctx context.Context, start, end []byte, limit int) ([]KVPair, error) {
-	iter := tx.snap.NewIter(start, end)
-	defer iter.Close()
-	var pairs []KVPair
-	for ok := iter.First(); ok && iter.Valid(); ok = iter.Next() {
-		if limit > 0 && len(pairs) >= limit {
-			break
-		}
-		pairs = append(pairs, KVPair{
-			Key:   append([]byte(nil), iter.Key()...),
-			Value: append([]byte(nil), iter.Value()...),
-		})
-	}
-	return pairs, iter.Error()
+	return collectIter(tx.snap.NewIter(start, end), limit, false)
 }
 
 // GetRangeReverse scans keys in [start, end) newest-first within the snapshot.
 func (tx *dpxTx) GetRangeReverse(ctx context.Context, start, end []byte, limit int) ([]KVPair, error) {
-	return collectIter(tx.snap.NewIter(start, end), limit, true)
+	return reverseRange(tx.snap, start, end, limit)
 }
 
 // AllocateNextSequence returns a strictly monotonic sequence number.

@@ -16,6 +16,7 @@ package memory
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"sort"
 	"testing"
@@ -1137,5 +1138,110 @@ func TestSharded_NewIter_ExcludesReservedKeys(t *testing.T) {
 		if len(k) >= 6 && k[:6] == "__dpx:" {
 			t.Errorf("sharded consumer iter exposed reserved key: %q", k)
 		}
+	}
+}
+
+// A range scan is read lazily on every memory engine. Writes that land after
+// the snapshot, including between two pulls of the same scan, stay invisible
+// to it: updated keys keep their snapshot value, deleted keys stay, new keys
+// do not appear. Keys come back in global order across shards, and Prev steps
+// back over pairs already returned.
+func TestNewIter_LazyScanSeesOnlyItsSnapshot(t *testing.T) {
+	engines := []struct {
+		name string
+		open func() engine.StorageEngine
+	}{
+		{"single", func() engine.StorageEngine { return New() }},
+		{"sharded", func() engine.StorageEngine { return NewSharded() }},
+		{"mvcc-sharded", func() engine.StorageEngine { return NewMVCCSharded() }},
+	}
+	key := func(i int) []byte { return []byte(fmt.Sprintf("k%05d", i)) }
+	write := func(t *testing.T, e engine.StorageEngine, set map[string]string, del ...string) {
+		t.Helper()
+		b := e.NewBatch()
+		for k, v := range set {
+			b.Set([]byte(k), []byte(v))
+		}
+		for _, k := range del {
+			b.Delete([]byte(k))
+		}
+		if err := e.ApplyBatch(b, engine.WriteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range engines {
+		t.Run(tc.name, func(t *testing.T) {
+			e := tc.open()
+			defer func() { _ = e.Close() }()
+			seed := map[string]string{"__dpx:ver:k00001": "internal"}
+			for i := 0; i < 500; i++ {
+				seed[string(key(i))] = "v0"
+			}
+			write(t, e, seed)
+
+			snap, err := e.GetSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = snap.Close() }()
+			it := snap.NewIter(key(100), key(400))
+			defer func() { _ = it.Close() }()
+
+			var got []string
+			ok := it.First()
+			for ; ok && len(got) < 10; ok = it.Next() {
+				got = append(got, string(it.Key()))
+			}
+			// Mid-scan: change keys ahead of and behind the cursor.
+			write(t, e, map[string]string{string(key(200)): "v1", string(key(150)) + "x": "new"}, string(key(300)))
+			for i := 500; i < 600; i++ {
+				write(t, e, map[string]string{string(key(i)): "late"})
+			}
+			for ; ok; ok = it.Next() {
+				if string(it.Value()) != "v0" {
+					t.Fatalf("%s = %q, want the snapshot value", it.Key(), it.Value())
+				}
+				got = append(got, string(it.Key()))
+			}
+			if len(got) != 300 || got[0] != string(key(100)) || got[299] != string(key(399)) {
+				t.Fatalf("scan returned %d keys from %s to %s, want 300 from k00100 to k00399",
+					len(got), got[0], got[len(got)-1])
+			}
+			for i := 1; i < len(got); i++ {
+				if got[i] <= got[i-1] {
+					t.Fatalf("keys out of order: %s after %s", got[i], got[i-1])
+				}
+			}
+			if !it.Prev() || string(it.Key()) != string(key(399)) {
+				t.Fatalf("Prev from the end = %q, want k00399", it.Key())
+			}
+
+			// The same range backwards, from a fresh snapshot, with writes
+			// landing mid-scan again.
+			rsnap, err := e.GetSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rsnap.Close() }()
+			rit := rsnap.(engine.ReverseSnapshot).NewReverseIter(key(100), key(400))
+			defer func() { _ = rit.Close() }()
+			var back []string
+			for ok := rit.First(); ok; ok = rit.Next() {
+				if len(back) == 5 {
+					write(t, e, map[string]string{string(key(250)): "v2", string(key(250)) + "x": "new"})
+				}
+				back = append(back, string(rit.Key()))
+			}
+			// k00300 was deleted and k00150x added before this snapshot.
+			if len(back) != 300 || back[0] != string(key(399)) || back[299] != string(key(100)) {
+				t.Fatalf("reverse scan returned %d keys from %s to %s, want 300 from k00399 to k00100",
+					len(back), back[0], back[len(back)-1])
+			}
+			for i := 1; i < len(back); i++ {
+				if back[i] >= back[i-1] {
+					t.Fatalf("reverse keys out of order: %s after %s", back[i], back[i-1])
+				}
+			}
+		})
 	}
 }

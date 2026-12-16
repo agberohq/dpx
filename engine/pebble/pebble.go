@@ -233,6 +233,16 @@ func (s *pebbleSnapshot) NewIter(start, end []byte) engine.Iterator {
 	return &pebbleConsumerIter{iter: iter}
 }
 
+// NewReverseIter implements engine.ReverseSnapshot with Pebble's own
+// backward iteration.
+func (s *pebbleSnapshot) NewReverseIter(start, end []byte) engine.Iterator {
+	iter, err := s.snap.NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
+	if err != nil {
+		return &errIter{err: err}
+	}
+	return &pebbleReverseIter{pebbleConsumerIter{iter: iter}}
+}
+
 func (s *pebbleSnapshot) Sequence() uint64 { return s.seq }
 func (s *pebbleSnapshot) Close() error     { return s.snap.Close() }
 
@@ -287,11 +297,29 @@ func (i *pebbleConsumerIter) Prev() bool {
 	return i.iter.Valid()
 }
 
-func (i *pebbleConsumerIter) Valid() bool   { return i.iter.Valid() }
-func (i *pebbleConsumerIter) Key() []byte   { return append([]byte(nil), i.iter.Key()...) }
-func (i *pebbleConsumerIter) Value() []byte { return append([]byte(nil), i.iter.Value()...) }
+func (i *pebbleConsumerIter) Valid() bool { return i.iter.Valid() }
+
+// Key and Value return Pebble's slices, valid until the iterator moves, as
+// engine.Iterator documents; consumers copy what they keep.
+func (i *pebbleConsumerIter) Key() []byte   { return i.iter.Key() }
+func (i *pebbleConsumerIter) Value() []byte { return i.iter.Value() }
 func (i *pebbleConsumerIter) Error() error  { return i.iter.Error() }
 func (i *pebbleConsumerIter) Close() error  { return i.iter.Close() }
+
+// pebbleReverseIter walks a range from its last key down: First is the
+// greatest key and Next moves to smaller ones.
+type pebbleReverseIter struct{ pebbleConsumerIter }
+
+func (i *pebbleReverseIter) First() bool {
+	if !i.iter.Last() {
+		return false
+	}
+	i.skipReservedBackward()
+	return i.iter.Valid()
+}
+
+func (i *pebbleReverseIter) Next() bool { return i.pebbleConsumerIter.Prev() }
+func (i *pebbleReverseIter) Prev() bool { return i.pebbleConsumerIter.Next() }
 
 // Batch
 

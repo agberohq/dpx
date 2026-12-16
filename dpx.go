@@ -315,7 +315,7 @@ func (n *Node) GetRangeReverse(_ context.Context, start, end []byte, limit int) 
 		return nil, err
 	}
 	defer snap.Close()
-	return collectIter(snap.NewIter(start, end), limit, true)
+	return reverseRange(snap, start, end, limit)
 }
 
 // WatchKey registers a watch on a key prefix. Best-effort delivery.

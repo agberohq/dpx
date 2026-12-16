@@ -46,13 +46,12 @@ var entryPool = sync.Pool{
 // The writeCh depth of 1 means Phase A blocks only when Phase B is still
 // committing, which is the natural backpressure point.
 type directProposer struct {
-	fsm           *dpxFSM
-	closed        atomic.Bool
-	index         uint64
-	submitCh      chan *proposalEntry
-	done          chan struct{}
-	wg            sync.WaitGroup
-	flushInterval time.Duration // configurable per proposer type
+	fsm      *dpxFSM
+	closed   atomic.Bool
+	index    uint64
+	submitCh chan *proposalEntry
+	done     chan struct{}
+	wg       sync.WaitGroup
 }
 
 const (
@@ -62,11 +61,6 @@ const (
 
 	// maxBatchSize caps how many entries one phase-A pass may contain.
 	maxBatchSize = 2048
-
-	// defaultFlushInterval is used by the non-sharded single proposer.
-	// Reduced from 1ms to 250µs to lower latency for the single-shard path.
-	// The drain loop still fills batches naturally at high concurrency.
-	defaultFlushInterval = 250 * time.Microsecond
 )
 
 const maxStackShadow = 64
@@ -76,20 +70,10 @@ type shadowEntry struct {
 	epoch engine.EpochRecord
 }
 
-func newDirectProposer(
-	eng engine.StorageEngine,
-	syncPolicy shared.SyncPolicy,
-	w shared.WatchNotifier,
-	metrics *shared.Metrics,
-	telemetry *shared.Telemetry,
-) (*directProposer, error) {
-	return newDirectProposerWithInterval(eng, syncPolicy, w, metrics, telemetry, defaultFlushInterval)
-}
-
 // newDirectProposerNoLoop creates a directProposer without starting an
 // applierLoop goroutine. Used by shardedDirectProposer where ProposeDirect
 // calls ApplyOneDirect directly — the loop goroutine would just waste a
-// thread sleeping on a ticker that nobody ever triggers via submitCh.
+// thread blocked on a submitCh that nobody ever sends to.
 func newDirectProposerNoLoop(
 	eng engine.StorageEngine,
 	syncPolicy shared.SyncPolicy,
@@ -109,13 +93,12 @@ func newDirectProposerNoLoop(
 	}, nil
 }
 
-func newDirectProposerWithInterval(
+func newDirectProposer(
 	eng engine.StorageEngine,
 	syncPolicy shared.SyncPolicy,
 	w shared.WatchNotifier,
 	metrics *shared.Metrics,
 	telemetry *shared.Telemetry,
-	interval time.Duration,
 ) (*directProposer, error) {
 	clock := hlc.NewClock()
 	f := newFSM(eng, syncPolicy, w, metrics, clock)
@@ -125,10 +108,9 @@ func newDirectProposerWithInterval(
 		return nil, err
 	}
 	d := &directProposer{
-		fsm:           f,
-		submitCh:      make(chan *proposalEntry, submitBufSize),
-		done:          make(chan struct{}),
-		flushInterval: interval,
+		fsm:      f,
+		submitCh: make(chan *proposalEntry, submitBufSize),
+		done:     make(chan struct{}),
 	}
 	// Always use the inline applyBatchDirect path (d.sharded = false).
 	// The shardedDirectProposer already provides parallelism by routing each
@@ -148,16 +130,11 @@ func (d *directProposer) ProposeDirect(p *shared.Proposal) (shared.ApplyResult, 
 	}
 
 	var t0 time.Time
+	// Ownership of an entry: the caller takes it from the pool, the applier
+	// holds it from submission until it sends the result, and the caller
+	// returns it to the pool after reading that result. A pooled entry
+	// therefore always has an empty result channel.
 	entry := entryPool.Get().(*proposalEntry)
-	// A pooled entry may still hold the result of a request whose caller
-	// gave up at shutdown (see the d.done case below). Drop it before
-	// submitting, or the wait below would return that stale result before
-	// this proposal is applied. Nothing else can write here: the applier
-	// sends to an entry only after it was submitted, and pools it after.
-	select {
-	case <-entry.resultCh:
-	default:
-	}
 	entry.p = p
 	if d.fsm.telemetry != nil {
 		t0 = time.Now()
@@ -180,19 +157,14 @@ func (d *directProposer) ProposeDirect(p *shared.Proposal) (shared.ApplyResult, 
 		if d.fsm.telemetry != nil {
 			d.fsm.telemetry.DirectRoundTrip.Record(time.Since(t0))
 		}
-		// Do NOT reset entry.p here — applyBatchDirect may still be
-		// reading entry.p.Writes for watcher notifications.
-		// The entry is returned to the pool by applyBatchDirect after
-		// all references are released.
+		// The send was the applier's last touch of entry.
+		entryPool.Put(entry)
 		return res, nil
 	case <-d.done:
-		// After the send above, the entry belongs to the applier: it may
-		// already have received it from submitCh and be applying it right
-		// now, so touching entry (entry.p = nil, entryPool.Put) here would
-		// race the applier's reads and double-return the entry to the
-		// pool. The applier either applies the entry and pools it
-		// normally, or — if it exited before receiving it — the entry
-		// stays in the channel buffer and is collected by the GC.
+		// After the send above the applier owns the entry, and it may be
+		// applying it right now. Abandon it instead of pooling it: the
+		// applier's result lands in the unread buffer and the entry is
+		// garbage collected, so no later caller can read that result.
 		return shared.ApplyResult{}, errDirectClosed
 	}
 }
@@ -218,16 +190,15 @@ func (d *directProposer) Shutdown() error {
 	return nil
 }
 
-// applierLoop — Phase A.
-// Owns FSM state exclusively. Drains submitCh, runs conflict detection,
-// builds the engine batch, then hands off to writeLoop via writeCh.
+// applierLoop applies proposals in arrival order. It blocks for the first
+// proposal, takes whatever else is already queued (up to maxBatchSize), and
+// applies them as one batch. Batches form on their own under load, because
+// callers queue up while a batch is being applied, and a lone proposal is
+// applied at once instead of waiting for a timer to fill a batch.
 func (d *directProposer) applierLoop() {
 	defer d.wg.Done()
 
 	batch := make([]*proposalEntry, 0, maxBatchSize)
-	ticker := time.NewTicker(d.flushInterval)
-	defer ticker.Stop()
-
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -245,24 +216,26 @@ func (d *directProposer) applierLoop() {
 	for {
 		select {
 		case <-d.done:
-			flush()
+			// Proposals still queued are not applied: their callers are
+			// told the proposer closed, so applying them would turn that
+			// answer into a write that happened anyway.
 			return
-		case <-ticker.C:
-			flush()
 		case entry := <-d.submitCh:
 			batch = append(batch, entry)
-		drain:
-			for len(batch) < maxBatchSize {
-				select {
-				case e := <-d.submitCh:
-					batch = append(batch, e)
-				default:
-					break drain
-				}
-			}
-			if len(batch) >= maxBatchSize {
-				flush()
-			}
+			d.drainInto(&batch)
+			flush()
+		}
+	}
+}
+
+// drainInto appends already-queued proposals to batch without blocking.
+func (d *directProposer) drainInto(batch *[]*proposalEntry) {
+	for len(*batch) < maxBatchSize {
+		select {
+		case e := <-d.submitCh:
+			*batch = append(*batch, e)
+		default:
+			return
 		}
 	}
 }
@@ -420,19 +393,12 @@ func (d *directProposer) deliverResults(entries []*proposalEntry, results []shar
 		if results[i].Err == nil && !results[i].Conflict && d.fsm.watchers != nil {
 			d.fsm.watchers.NotifyBatch(entry.p.Writes, d.fsm.metrics)
 		}
-		// ProposeDirect drains a reused entry before submitting it, so the
-		// channel should be empty here. Drain anyway: a blocked send would
-		// stall the applier and with it the whole node.
-		select {
-		case <-entry.resultCh:
-		default:
-		}
-		entry.resultCh <- results[i]
-		// Return entry to pool AFTER all references to entry.p are released.
-		// ProposeDirect waits on entry.resultCh, so it won't reuse the entry
-		// until this send completes. Then we reset and pool it.
 		entry.p = nil
 		entry.accStart = time.Time{}
-		entryPool.Put(entry)
+		// This send is the applier's last touch of entry: the caller owns it
+		// again from here and pools it after reading. Each submission gets
+		// exactly one send into an empty one-slot channel, so it never
+		// blocks.
+		entry.resultCh <- results[i]
 	}
 }

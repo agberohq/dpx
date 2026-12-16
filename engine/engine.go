@@ -136,6 +136,14 @@ type Iterator interface {
 	Close() error
 }
 
+// ReverseSnapshot is implemented by snapshots that can scan a range from its
+// last key down without reading the rest of the range. The iterator's First
+// is the greatest key in [start, end) and Next moves to smaller keys.
+// __dpx: prefix keys are excluded, as in NewIter.
+type ReverseSnapshot interface {
+	NewReverseIter(start, end []byte) Iterator
+}
+
 // Batch collects mutations for atomic application via ApplyBatch.
 // Batch contains no Data() method — wire serialisation is handled
 // by the Proposal type, not by the engine batch.

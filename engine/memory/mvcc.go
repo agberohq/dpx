@@ -833,6 +833,11 @@ func (s *mvccSnapshot) NewIter(start, end []byte) engine.Iterator {
 	return s.engine.newIterator(start, end, s.seq)
 }
 
+// NewReverseIter implements engine.ReverseSnapshot.
+func (s *mvccSnapshot) NewReverseIter(start, end []byte) engine.Iterator {
+	return mvccIter(s.engine.shards[:], s.seq, scanRange{start: string(start), end: string(end), reverse: true})
+}
+
 func (s *mvccSnapshot) Sequence() uint64 { return s.seq }
 func (s *mvccSnapshot) Close() error {
 	// Release this snapshot from tracking.
@@ -868,93 +873,11 @@ func latestVersionAt(av *atomicValue, entries []*mvccEntry, target uint64) int {
 	return best
 }
 
-// newIterator creates an iterator over the key range at the given sequence.
+// newIterator creates a lazy iterator over the key range at the given
+// sequence, merging the shards' ordered key indexes.
 func (e *MVCCEngine) newIterator(start, end []byte, seq uint64) engine.Iterator {
-	var pairs [][2][]byte
-	ss, se := string(start), string(end)
-	prefix := "__dpx:"
-
-	for i := range e.shards {
-		st := e.shards[i]
-		st.mu.RLock()
-		st.keys.Ascend(ss, func(k string) bool {
-			if se != "" && k >= se {
-				return false
-			}
-			// Skip internal keys
-			if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
-				return true
-			}
-			// Lock-free read of entry slice
-			av := st.data[k]
-			entries := av.Load()
-			if len(entries) == 0 {
-				return true
-			}
-			// Find the right version
-			idx := latestVersionAt(av, entries, seq)
-			if idx >= 0 && !entries[idx].deleted {
-				cp := make([]byte, len(entries[idx].value))
-				copy(cp, entries[idx].value)
-				pairs = append(pairs, [2][]byte{[]byte(k), cp})
-			}
-			return true
-		})
-		st.mu.RUnlock()
-	}
-
-	sort.Slice(pairs, func(i, j int) bool {
-		return string(pairs[i][0]) < string(pairs[j][0])
-	})
-
-	return &mvccIter{pairs: pairs, pos: -1}
+	return mvccIter(e.shards[:], seq, scanRange{start: string(start), end: string(end)})
 }
-
-// mvccIter is an iterator over MVCC data.
-type mvccIter struct {
-	pairs [][2][]byte
-	pos   int
-}
-
-func (it *mvccIter) First() bool {
-	it.pos = 0
-	return it.pos < len(it.pairs)
-}
-
-func (it *mvccIter) Next() bool {
-	it.pos++
-	return it.pos < len(it.pairs)
-}
-
-func (it *mvccIter) Prev() bool {
-	if it.pos <= 0 {
-		it.pos = -1
-		return false
-	}
-	it.pos--
-	return true
-}
-
-func (it *mvccIter) Valid() bool {
-	return it.pos >= 0 && it.pos < len(it.pairs)
-}
-
-func (it *mvccIter) Key() []byte {
-	if !it.Valid() {
-		return nil
-	}
-	return it.pairs[it.pos][0]
-}
-
-func (it *mvccIter) Value() []byte {
-	if !it.Valid() {
-		return nil
-	}
-	return it.pairs[it.pos][1]
-}
-
-func (it *mvccIter) Error() error { return nil }
-func (it *mvccIter) Close() error { return nil }
 
 // Helpers
 
