@@ -149,6 +149,15 @@ func (d *directProposer) ProposeDirect(p *shared.Proposal) (shared.ApplyResult, 
 
 	var t0 time.Time
 	entry := entryPool.Get().(*proposalEntry)
+	// A pooled entry may still hold the result of a request whose caller
+	// gave up at shutdown (see the d.done case below). Drop it before
+	// submitting, or the wait below would return that stale result before
+	// this proposal is applied. Nothing else can write here: the applier
+	// sends to an entry only after it was submitted, and pools it after.
+	select {
+	case <-entry.resultCh:
+	default:
+	}
 	entry.p = p
 	if d.fsm.telemetry != nil {
 		t0 = time.Now()
@@ -411,9 +420,9 @@ func (d *directProposer) deliverResults(entries []*proposalEntry, results []shar
 		if results[i].Err == nil && !results[i].Conflict && d.fsm.watchers != nil {
 			d.fsm.watchers.NotifyBatch(entry.p.Writes, d.fsm.metrics)
 		}
-		// Drain first: an entry reused after a shutdown-abandoned request
-		// may still hold an unread buffered result, which would block this
-		// send forever. resultCh has capacity 1, so drain+send never blocks.
+		// ProposeDirect drains a reused entry before submitting it, so the
+		// channel should be empty here. Drain anyway: a blocked send would
+		// stall the applier and with it the whole node.
 		select {
 		case <-entry.resultCh:
 		default:
@@ -427,9 +436,3 @@ func (d *directProposer) deliverResults(entries []*proposalEntry, results []shar
 		entryPool.Put(entry)
 	}
 }
-
-// Called from writeLoop — runs concurrently with the next preparePhaseA.
-//
-// SAFETY: touches ONLY fields of preparedBatch — zero access to directProposer
-// or dpxFSM fields (except the atomic applied.Store via pb.fsm).
-// Returns pooled slices to the pool after all callers have been notified.

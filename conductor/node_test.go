@@ -1,6 +1,7 @@
 package conductor
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/agberohq/dpx/engine/memory"
@@ -165,5 +166,38 @@ func TestNode_AppliedIndex(t *testing.T) {
 	seq := eng.CurrentSequence()
 	if seq < 5 {
 		t.Errorf("CurrentSequence = %d, want >= 5", seq)
+	}
+}
+
+// An entry abandoned by a shutdown returns to the shared pool with its result
+// still buffered. A later proposal that takes it must wait for its own result:
+// reading the stale one acknowledges the write before it is applied.
+func TestNode_ReusedEntryDoesNotReturnStaleResult(t *testing.T) {
+	eng := memory.New()
+	node, err := Open(shared.Config{NodeID: "node1", Engine: eng}, eng, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer node.Shutdown()
+
+	const n = 64
+	for range n {
+		abandoned := &proposalEntry{resultCh: make(chan shared.ApplyResult, 1)}
+		abandoned.resultCh <- shared.ApplyResult{Conflict: true}
+		entryPool.Put(abandoned)
+	}
+	for i := range n {
+		key := []byte(fmt.Sprintf("key-%d", i))
+		p := &shared.Proposal{Writes: []shared.WriteEntry{{Op: shared.OpSet, Key: key, Value: []byte("v")}}}
+		result, err := node.Propose(p.Marshal())
+		if err != nil {
+			t.Fatalf("Propose %d: %v", i, err)
+		}
+		if result.Conflict {
+			t.Fatalf("proposal %d returned a stale result", i)
+		}
+		if val, err := eng.Get(key); err != nil || string(val) != "v" {
+			t.Fatalf("proposal %d was acknowledged before its write applied: %q, %v", i, val, err)
+		}
 	}
 }
