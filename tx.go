@@ -212,6 +212,11 @@ func (tx *dpxTx) GetRange(ctx context.Context, start, end []byte, limit int) ([]
 	return pairs, iter.Error()
 }
 
+// GetRangeReverse scans keys in [start, end) newest-first within the snapshot.
+func (tx *dpxTx) GetRangeReverse(ctx context.Context, start, end []byte, limit int) ([]KVPair, error) {
+	return collectIter(tx.snap.NewIter(start, end), limit, true)
+}
+
 // AllocateNextSequence returns a strictly monotonic sequence number.
 // It uses a node-level atomic counter so the sequence is globally monotonic
 // across all shards — the sharded engine has per-shard applied indices that

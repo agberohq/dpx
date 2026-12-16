@@ -51,6 +51,7 @@ type KVTx interface {
 	Delete(ctx context.Context, key []byte) error
 	AtomicAdd(ctx context.Context, key []byte, delta int64) (int64, error)
 	GetRange(ctx context.Context, start, end []byte, limit int) ([]KVPair, error)
+	GetRangeReverse(ctx context.Context, start, end []byte, limit int) ([]KVPair, error)
 	AllocateNextSequence(ctx context.Context) (uint64, error)
 }
 

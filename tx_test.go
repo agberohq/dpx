@@ -425,6 +425,25 @@ func TestTx_GetRange_LimitApplied(t *testing.T) {
 	}
 }
 
+func TestTx_GetRangeReverse(t *testing.T) {
+	snap := newFakeSnapshot(1)
+	for _, k := range []string{"s:a", "s:b", "s:c", "s:d"} {
+		snap.set(k, []byte("v"), 1, false)
+	}
+	tx := newTx(snap)
+
+	pairs, err := tx.GetRangeReverse(context.Background(), []byte("s:"), []byte("s:~"), 2)
+	if err != nil {
+		t.Fatalf("GetRangeReverse: %v", err)
+	}
+	if len(pairs) != 2 || string(pairs[0].Key) != "s:d" || string(pairs[1].Key) != "s:c" {
+		t.Fatalf("reverse pairs = %v, want s:d then s:c", pairs)
+	}
+	if len(tx.readSet) != 0 {
+		t.Errorf("GetRangeReverse must not populate readSet, got %v", tx.readSet)
+	}
+}
+
 func TestTx_Empty_NoWrites(t *testing.T) {
 	tx := newTx(newFakeSnapshot(1))
 	if !tx.empty() {
